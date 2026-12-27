@@ -37,14 +37,17 @@
 | `update(addedOrigins:)` | 入っている版より新しい | 更新のダイアログを出して置き換える。`addedOrigins` が空でなければ増えるサイトを並べる |
 | `builtIn` | 同じ `id` が組み込み | 何もせず、組み込みは置き換えられないと伝える |
 | `sameVersion` | 版が同じ | 何もせず、もう入っていると伝える |
-| `olderVersion` | 入っている版のほうが新しい | 何もせず、新しい版が入っていると伝える。それでも入れ替えたいなら Remove… してから入れ直すよう添える |
-| `incomparable` | どちらかの版が比べられない形 | 何もせず、版を比べられないと伝える。それでも入れ替えたいなら Remove… してから入れ直すよう添える |
+| `olderVersion` | 入っている版のほうが新しい | 何もせず、新しい版が入っていると伝える。それでも入れ替えたいならプラグインを Remove… してから入れ直すよう添える（文面は下記） |
+| `incomparable` | どちらかの版が比べられない形 | 何もせず、版を比べられないと伝える。それでも入れ替えたいならプラグインを Remove… してから入れ直すよう添える（文面は下記） |
 | `setupChanged` | 新しい版で `sessionSetting` が付いた、またはキーが変わった | 何もせず、次の文面で伝える（下記） |
 
 - 版は、数字を `.` でつないだ形（`1`、`1.2`、`1.2.10`）だけを比べる。足りない桁は 0 とみなすので `1.2` と `1.2.0` は同じ版。先頭の 0（`01`）、空の桁、数字以外は比べられない形とする。
 - `addedOrigins` は、新しい manifest の `sessionOrigins` のうち古い manifest に無いもの（比べるのは `LiveFolderSessionOrigin` で正規化した値、表示は新しい manifest の書き方）。
 - `sessionSetting` が無くなる更新は、権限が減るだけなので `update` に含める。
 - `setupChanged` の文面: タイトル「Can’t update “<name>”」、本文「Version <version> sets up its folders differently, so your current “<name>” folders wouldn’t work with it. To use it, delete those folders, remove the plugin, add version <version>, and create the folders again.」。古い版はフォルダー作成時に何も聞かず、新しい版は入力を求めるので、今のフォルダーは新しい版で動かない。プラグインを入れ直しても今のフォルダーは古いまま残るので、フォルダーを消して作り直すところまで案内する。このダイアログは Add Plugin… と同じ Settings → Extensions で出るので、画面の場所は書かない。
+- `olderVersion` の文面: 「A newer version of “<name>” (<installed>) is already installed. To use version <version> instead, remove the plugin, then add this version.」
+- `incomparable` の文面: 「Cra can’t tell whether version <version> of “<name>” is newer than the installed <installed>. To use it anyway, remove the plugin, then add this version.」
+- 消すものは「the plugin」「those folders」と必ず名指しする。どちらを消すのか分からない書き方はしない。
 
 ### 既存のフォルダーの origin（CraCore）
 
