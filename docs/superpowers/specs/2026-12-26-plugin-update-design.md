@@ -44,7 +44,7 @@
 - 版は、数字を `.` でつないだ形（`1`、`1.2`、`1.2.10`）だけを比べる。足りない桁は 0 とみなすので `1.2` と `1.2.0` は同じ版。先頭の 0（`01`）、空の桁、数字以外は比べられない形とする。
 - `addedOrigins` は、新しい manifest の `sessionOrigins` のうち古い manifest に無いもの（比べるのは `LiveFolderSessionOrigin` で正規化した値、表示は新しい manifest の書き方）。
 - `sessionSetting` が無くなる更新は、権限が減るだけなので `update` に含める。
-- `setupChanged` の文面: 「This version of “<name>” asks for an address when you add a folder, and your “<name>” folders don’t have one. To use it, remove the plugin, add this version, and create your folders again.」。Remove… して入れ直しても既存のフォルダーは古い設定のまま残り、新しい版が求めるアドレスを持たないので、フォルダーの作り直しまで案内する。
+- `setupChanged` の文面: タイトル「Can’t update “<name>”」、本文「Version <version> sets up its folders differently, so your current “<name>” folders wouldn’t work with it. To use it, delete those folders, remove the plugin, add version <version>, and create the folders again.」。古い版はフォルダー作成時に何も聞かず、新しい版は入力を求めるので、今のフォルダーは新しい版で動かない。プラグインを入れ直しても今のフォルダーは古いまま残るので、フォルダーを消して作り直すところまで案内する。このダイアログは Add Plugin… と同じ Settings → Extensions で出るので、画面の場所は書かない。
 
 ### 既存のフォルダーの origin（CraCore）
 
