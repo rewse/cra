@@ -39,11 +39,12 @@
 | `sameVersion` | 版が同じ | 何もせず、もう入っていると伝える |
 | `olderVersion` | 入っている版のほうが新しい | 何もせず、新しい版が入っていると伝える。それでも入れ替えたいなら Remove… してから入れ直すよう添える |
 | `incomparable` | どちらかの版が比べられない形 | 何もせず、版を比べられないと伝える。それでも入れ替えたいなら Remove… してから入れ直すよう添える |
-| `setupChanged` | 新しい版で `sessionSetting` が付いた、またはキーが変わった | 何もせず、今のフォルダーがアドレスを失うので Remove… して入れ直すよう伝える |
+| `setupChanged` | 新しい版で `sessionSetting` が付いた、またはキーが変わった | 何もせず、次の文面で伝える（下記） |
 
 - 版は、数字を `.` でつないだ形（`1`、`1.2`、`1.2.10`）だけを比べる。足りない桁は 0 とみなすので `1.2` と `1.2.0` は同じ版。先頭の 0（`01`）、空の桁、数字以外は比べられない形とする。
 - `addedOrigins` は、新しい manifest の `sessionOrigins` のうち古い manifest に無いもの（比べるのは `LiveFolderSessionOrigin` で正規化した値、表示は新しい manifest の書き方）。
 - `sessionSetting` が無くなる更新は、権限が減るだけなので `update` に含める。
+- `setupChanged` の文面: 「This version of “<name>” asks for an address when you add a folder, and your “<name>” folders don’t have one. To use it, remove the plugin, add this version, and create your folders again.」。Remove… して入れ直しても既存のフォルダーは古い設定のまま残り、新しい版が求めるアドレスを持たないので、フォルダーの作り直しまで案内する。
 
 ### 既存のフォルダーの origin（CraCore）
 
