@@ -17,73 +17,108 @@
 
 - 更新の確認、自動更新、更新元の固定。
 - 組み込みプラグインの置き換え。
+- プラグイン単位の新しい同意記録を保存すること。既存フォルダーの `sessionOrigins` を同意記録として使う。
+- 同じユーザー権限を持つ別プロセスによる、更新用一時ディレクトリの改ざんを防ぐこと。
 
 ## 現状（2026-12-26 の main、1004edac9）
 
 - `LiveFolderPluginStore.install` は同じ ID が入っていると「A plugin with this ID is already installed」で止まる。`describe` の実行とアイコンの確認は、インストール先に触る前に済む。
 - 版は自由な文字列（`LiveFolderPluginManifest.version`）。
-- 入れたプラグインのフォルダーは、作成時の `sessionOrigins`（manifest の値と、`sessionSetting` で入力したアドレスの origin）を `LiveFolderPluginConfiguration.sessionOrigins` に保存し、それにしか届かない（`allowedOrigins` は組み込み以外では保存値だけを返す）。作成時の計算は `LiveFolderManager.configuration(entry:settings:filters:state:)` にある。
+- 入れたプラグインのフォルダーは、作成時の `sessionOrigins`（manifest の値と、`sessionSetting` で入力したアドレスの origin）を `LiveFolderPluginConfiguration.sessionOrigins` に保存する。これは、そのフォルダーについてユーザーが同意したoriginの記録である。
 - 同意のダイアログは `PluginsPane.add()` にあり、manifest の `sessionOrigins` と `sessionSetting` の有無を並べる。
 
 ## 設計
 
 ### 判断（CraCore）
 
-`LiveFolderPluginInstallPlan`（新しいファイル `LiveFolderPluginInstallPlan.swift`）が、入れようとしている manifest と、同じ `id` の入っている manifest（無ければ nil）と、それが組み込みかどうかから、次のどれかを決める。
+`LiveFolderPluginInstallPlan` が、入れようとしているmanifest、同じ `id` の入っているmanifest（無ければnil）、それが組み込みかどうか、そのプラグインを使う全フォルダーの設定と保存済み `sessionOrigins` から、次のどれかを決める。
 
 | 結果 | 条件 | アプリの動き |
 |---|---|---|
 | `install` | 同じ `id` が無い | 今と同じ同意ダイアログを出して入れる |
-| `update(addedOrigins:)` | 入っている版より新しい | 更新のダイアログを出して置き換える。`addedOrigins` が空でなければ増えるサイトを並べる |
+| `update` | 入っている版より新しく、全フォルダーの新しいoriginを計算できる | 更新のダイアログを出して置き換える |
 | `builtIn` | 同じ `id` が組み込み | 何もせず、組み込みは置き換えられないと伝える |
 | `sameVersion` | 版が同じ | 何もせず、もう入っていると伝える |
-| `olderVersion` | 入っている版のほうが新しい | 何もせず、新しい版が入っていると伝える。それでも入れ替えたいならプラグインを Remove… してから入れ直すよう添える（文面は下記） |
-| `incomparable` | どちらかの版が比べられない形 | 何もせず、版を比べられないと伝える。それでも入れ替えたいならプラグインを Remove… してから入れ直すよう添える（文面は下記） |
-| `setupChanged` | 新しい版で `sessionSetting` が付いた、またはキーが変わった | 何もせず、次の文面で伝える（下記） |
+| `olderVersion` | 入っている版のほうが新しい | 何もせず、新しい版が入っていると伝える。それでも入れ替えたいならプラグインを Remove… してから入れ直すよう添える |
+| `incomparable` | どちらかの版が比べられない形 | 何もせず、版を比べられないと伝える。それでも入れ替えたいならプラグインを Remove… してから入れ直すよう添える |
+| `setupChanged` | 新しい版で `sessionSetting` が付いた、またはキーが変わった | 今のフォルダーを新しい版では使えないと伝える |
+| `folderSetupInvalid` | 同じ `sessionSetting` を使う既存フォルダーの設定値が無い、またはoriginとして不正 | 更新せず、該当するフォルダーを直すか削除してからもう一度追加するよう伝える |
 
-- 版は、数字を `.` でつないだ形（`1`、`1.2`、`1.2.10`）だけを比べる。足りない桁は 0 とみなすので `1.2` と `1.2.0` は同じ版。先頭の 0（`01`）、空の桁、数字以外は比べられない形とする。
-- `addedOrigins` は、新しい manifest の `sessionOrigins` のうち古い manifest に無いもの（比べるのは `LiveFolderSessionOrigin` で正規化した値、表示は新しい manifest の書き方）。
+- 版は、数字を `.` でつないだ形（`1`、`1.2`、`1.2.10`）だけを比べる。足りない桁は0とみなすので `1.2` と `1.2.0` は同じ版。先頭の0（`01`）、空の桁、数字以外は比べられない形とする。
+- 更新時は、新manifestと各フォルダーの `settings` から更新後のoriginを先にすべて計算する。1件でも計算できなければ `folderSetupInvalid` とし、ファイルには触らない。
+- `addedOrigins` は、各フォルダーについて「更新後のoriginから、そのフォルダーの保存済み `sessionOrigins` を引いたもの」を正規化して重複を除く。manifest由来のoriginは新manifestの順で並べ、その後に `sessionSetting` 由来のoriginを正規化した文字列の辞書順で並べる。これにより、現在ロードしているmanifestが手作業で変わっていても、保存済みの同意記録にないoriginは必ず確認画面へ出る。
+- そのプラグインのフォルダーが無い場合は、新旧manifestの `sessionOrigins` を比較する。
 - `sessionSetting` が無くなる更新は、権限が減るだけなので `update` に含める。
-- `setupChanged` の文面: タイトル「Can’t update “<name>”」、本文「Version <version> sets up its folders differently, so your current “<name>” folders wouldn’t work with it. To use it, delete those folders, remove the plugin, add version <version>, and create the folders again.」。古い版はフォルダー作成時に何も聞かず、新しい版は入力を求めるので、今のフォルダーは新しい版で動かない。プラグインを入れ直しても今のフォルダーは古いまま残るので、フォルダーを消して作り直すところまで案内する。このダイアログは Add Plugin… と同じ Settings → Extensions で出るので、画面の場所は書かない。
-- `olderVersion` の文面: 「Version <installed> of “<name>” is already installed, which is newer. To use version <version> instead, remove the plugin, then add this version.」
-- `incomparable` の文面: 「Cra can’t tell whether version <version> of “<name>” is newer than the installed <installed>. To use it anyway, remove the plugin, then add this version.」
-- 消すものは「the plugin」「those folders」と必ず名指しする。どちらを消すのか分からない書き方はしない。
+- `update` は、確認画面に出す `addedOrigins`、各フォルダーへ保存する更新後のorigin、確認時の新旧manifestを保持する。ストアは承認後に同じ計画を作り直し、フォルダーの設定、保存済み同意、またはmanifestが変わっていれば更新せず、Add Plugin… をやり直すよう伝える。
+- `setupChanged`、`olderVersion`、`incomparable` の文面は従来の設計どおりとする。`folderSetupInvalid` は「Version <version> can’t use one or more current “<name>” folders because their setup address is missing or invalid. Fix or delete those folders, then add the plugin again.」とする。画面の場所は書かない。
+- 消すものは「the plugin」「those folders」と名指しする。どちらを消すのか分からない書き方はしない。
 
-### 既存のフォルダーの origin（CraCore）
+### 実効権限は常に狭い側へ倒す（CraCore）
 
-`LiveFolderManager.configuration` の origin の計算を、CraCore の `LiveFolderPluginConfiguration.origins(for manifest:, settings:) throws -> [String]` に移す。新しいフォルダーの作成と更新の両方がこれを使う。
+インストールしたプラグインについて、実際にセッション付きで使えるoriginは、フォルダーに保存した `sessionOrigins` と、現在のmanifestおよびフォルダーの `settings` から計算したoriginの共通部分にする。比較には `LiveFolderSessionOrigin` の正規化値を使う。
 
-更新が終わったら、そのプラグインの全フォルダーの `sessionOrigins` を、新しい manifest と各フォルダーの `settings` から計算し直す。同意は「この版にこれらのサイトを許す」ことなので、増えたサイトは既存のフォルダーにも届き、消えたサイトは既存のフォルダーからも外れる。入力したアドレスの origin は残る。
+この規則により、更新の途中でCraが終了してファイルとsidebar.jsonの片方だけが新しくなっても、次のどちらでも権限は増えない。
 
-### 置き換え（CraCore のファイル操作）
+- 新しいプラグインと古い `sessionOrigins`: 新版が追加したoriginは保存済み同意に無いので使えない。新版が削除したoriginはmanifestに無いので使えない。
+- 古いプラグインと新しい `sessionOrigins`: 新版だけが追加したoriginは旧manifestに無いので使えない。新版が削除したoriginは新しい保存値に無いので使えない。
 
-`LiveFolderPluginInstaller.replace(installed:with:in:)`（Foundation だけで書けるので CraCore に置き、一時ディレクトリでテストする）:
+`sessionSetting` の値が無い、または不正なら、インストールしたプラグインにはoriginを1つも渡さずエラーにする。組み込みプラグインは従来どおり、Craの更新でmanifestに増えたoriginを既存フォルダーへ追加できる。
 
-1. 新しい版を `.install-<UUID>` にコピーする。
-2. 入っている版を `.replaced-<UUID>` に移す。
-3. 新しい版を `<id>` に移す。失敗したら `.replaced-<UUID>` を `<id>` に戻して、エラーを投げる。
-4. `.replaced-<UUID>` を消す。
+### 確認したパッケージを取り違えない（アプリ）
 
-新しい ZIP の確認（manifest、スクリプト、`describe`、アイコン）は今と同じく 1 より前に済ませるので、壊れた ZIP は入っている版に触らない。無効にしていたプラグインは無効のまま（無効の一覧は `id` で持っている）。
+アプリ側の確認値は、CraCoreの判断に加えて、確認時の新旧 `LiveFolderPluginPackage` を保持する。`LiveFolderPluginPackage` はディレクトリ、manifest、scriptを含めて等価比較できるようにする。
 
-### ダイアログ（アプリ）
+承認後は新旧ディレクトリからパッケージを読み直し、全フォルダーから計画を作り直す。確認値と一致しなければ、置き換え前に止める。manifest、script、フォルダー設定、保存済み同意、またはディレクトリが変わった場合を検出する。アイコンなど、権限判断に使わないリソースは `verify` が更新直前に検証する。
 
-`PluginsPane.add()` が ZIP を読んだあと `LiveFolderPluginInstallPlan` を使う。
+### 置き換え、ロールバック、クラッシュ回復
+
+`LiveFolderPluginInstaller` は、置き換えを始める処理、成功を確定する処理、旧版へ戻す処理に分ける。開始時は新しい版を同じ親ディレクトリへコピーし、回復用マーカーを書いてから旧版をバックアップへ移し、新版を本来の場所へ移す。成功を確定するまでバックアップとマーカーを残す。
+
+アプリは置き換えの前に、対象プラグインIDと各フォルダーの古い `sessionOrigins` を更新ジャーナルへ同期保存する。その後の順序は次のとおりとする。
+
+1. ファイルの置き換えを開始し、旧版のバックアップを残す。
+2. 新版を再ロードし、確認したmanifestとscriptのパッケージがロードされたことを確かめる。有効なプラグインは `describe`、presentation、アイコンまでロードできたことを確かめる。
+3. 事前計算したoriginを全対象フォルダーへ反映し、sidebar.jsonを同期保存する。
+4. 更新ジャーナルを同期削除する。ここを更新の確定点とする。
+5. 旧版バックアップとファイル回復用マーカーを消す。
+
+2または3が失敗したら、メモリ上のフォルダーoriginを古い値へ戻し、sidebar.jsonを同期保存し、旧版を本来の場所へ戻して再ロードする。ロールバックにも失敗した場合は、最初の失敗と回復失敗、バックアップ位置を含む専用エラーを表示する。
+
+起動または通常の再ロード時に更新ジャーナルが残っていたら、前回の更新は未完了である。旧版バックアップを戻し、ジャーナルに保存した古い `sessionOrigins` を復元して同期保存してからプラグインをロードする。ジャーナルが消えた後に終了し、ファイル回復用マーカーだけが残った場合は、新版を確定済みとして旧版バックアップとマーカーを片付ける。回復中にSidebarStoreへ届かなければ対象プラグインをロードせず、次の回復機会まで権限を与えない。
+
+ロールバックが成功した通常の失敗では `.install-*`、`.replaced-*`、マーカー、更新ジャーナルを残さない。ロールバックに失敗した場合だけ、手作業で回復できるよう旧版バックアップとマーカーを残す。
+
+### 既存フォルダーの更新
+
+更新後に保存する `sessionOrigins` は、新manifestと各フォルダーの `settings` から事前計算した値を使う。同意は「この版にこれらのサイトを許す」ことなので、確認画面に出して承認された追加originは既存フォルダーにも届き、削除されたoriginは全フォルダーから外れる。入力したアドレスのoriginは残る。
+
+設定、フィルター、スナップショット、タブ、プラグインの有効・無効状態は変更しない。更新後のrefreshは、ファイル、ロード、origin、sidebar.jsonの確定が終わってから始める。
+
+### ダイアログとエラー（アプリ）
 
 - 更新、権限が増えない: タイトル「Update “<name>” to <version>?」、本文「Its folders and settings stay.」、ボタン「Update Plugin」。
-- 更新、権限が増える: 同じタイトルに、今の同意文と同じ形で増えるサイトだけを並べる本文。
-- 何もしない結果: 今のエラー表示（ペインの赤い注記）に理由を出す。
+- 更新、権限が増える: 同じタイトルに、保存済み同意から増えるoriginだけを並べる。
+- 何もしない結果: Settingsの赤い注記に理由を出す。
+- 更新中に計画が変わった、ユーザープラグインでなくなった、ロードまたは保存に失敗した、ロールバックに失敗した場合の文は、すべて `L10n.tr` を通す。
+
+### テスト
+
+CraCoreのテストで、manifestと保存済み同意がずれた場合の追加origin、複数フォルダーの和集合、不正な設定による更新拒否、実効権限の共通部分、置き換えの確定・ロールバック・回復を固定する。
+
+アプリの更新処理は小さなオーケストレーターへ分け、本番と同じファイル置換、ジャーナル、origin適用、同期保存の順序を一時ディレクトリで通す。成功、ロード失敗、保存失敗、ロールバック失敗、未完了ジャーナルからの回復、確認後のパッケージ変更をテストする。`LiveFolderPluginStore` はこのオーケストレーターを呼ぶだけにし、手動確認ではダイアログ、タブ保持、追加・削除origin、再起動回復を見る。
 
 ### ドキュメント
 
-`docs/live-folder-plugins.md` の Installing a package の節: 同じ `id` で新しい版の ZIP は置き換わる、権限が増えれば確認する、同じ版や古い版は置き換えない、を書く。
+`docs/live-folder-plugins.md` の Installing a package の節に、同じ `id` で新しい版のZIPは置き換わること、権限が増えれば確認すること、同じ版や古い版は置き換えないことを書く。内部の更新ジャーナルや回復手順は利用者向け文書には書かない。
 
 ## アプローチ
 
-1. **Add Plugin… を更新にも使う（採用）。** Victor の決定どおり。新しいボタンを足さない。
-2. 各行に「Update…」ボタンを足して ZIP を選ばせる。入口が 2 つになり、Victor の案と違う。
+1. **保存済み同意を基準にし、更新全体を回復可能にする（採用）。** 新しい永続形式を増やさず、既存フォルダーごとの同意を使う。実効権限を新旧の共通部分に制限するため、どの時点で終了しても権限が増えない。
+2. origin差分、不正なフォルダー、ローカライズだけを直す。更新途中のロード失敗や終了でファイルと権限がずれるため採用しない。
+3. プラグイン単位の同意記録を新設する。既存データの移行が必要で、フォルダーごとに異なる入力アドレスを持つ現在の構造にも合わないため採用しない。
 
 ## 実装者に任せること
 
-- 型と関数の細かい名前、エラー文言の細部。
-- テストを置くファイル（`LiveFolderPluginTests.swift` に足すか新しいファイルにするか）。
+- 更新ジャーナルとファイル回復用マーカーの内部ファイル名。
+- オーケストレーターの型名と、テストハーネスを既存スクリプトへ足すか専用スクリプトにするか。
+- ロールバック失敗の文面の細部。ただし旧版バックアップの場所と、Craを終了してその場所を残す必要があることを伝える。

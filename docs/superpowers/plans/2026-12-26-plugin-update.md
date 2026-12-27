@@ -2,257 +2,621 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 同じ `id` でより新しい版の ZIP を Add Plugin… したらプラグインを置き換え、権限が増えるときは確認し直し、フォルダーと設定は残す。
+**Goal:** 同じ `id` の新しいプラグインを、保存済みの同意を越えて権限を与えず、失敗や終了から回復できる形で上書きする。
 
-**Architecture:** 判断（更新かどうか、権限が増えるか、断るときの文面）、既存フォルダーの origin の計算、ファイルの入れ替えと巻き戻しを CraCore に置き、Swift Testing の表で回すテストで固定する。アプリ側（`LiveFolderPluginStore`、`PluginsPane`）はそれを呼んでダイアログを出し、更新後に各フォルダーの `sessionOrigins` を計算し直す。
+**Architecture:** CraCoreが、各フォルダーの保存済み `sessionOrigins` を基準に更新後のoriginと再同意の差分を決め、実効権限を保存済み同意と現manifestの共通部分へ制限する。ファイル置換は確定まで旧版を残し、アプリの更新ジャーナルが旧originを保存する。ロード、origin更新、sidebar.jsonの同期保存が終わる前に失敗または終了したら、旧版と旧originへ戻す。
 
-**Tech Stack:** Swift、CraCore（Foundation のみ）、Swift Testing、AppKit/SwiftUI（`PluginsPane`）。
+**Tech Stack:** Swift、CraCore（Foundationのみ）、Swift Testing、AppKit/SwiftUI、シェルのSwiftハーネス。
 
 **Spec:** `docs/superpowers/specs/2026-12-26-plugin-update-design.md`（ブランチ `plugin-update-docs`）
 
 ## Global Constraints
 
-- 実装は PR ブランチ `plugin-update`（`origin/main` 1004edac9 から）に commit する。`docs/superpowers/` は PR ブランチに入れない。
-- CraCore は AppKit、SwiftUI、CraEngine を import しない（`scripts/lint.py` の `core-platform-import`）。
-- 人が読む文は `L10n.tr("…")` を通す。文面は spec のとおり。
-- 版の形: 数字を `.` でつないだもの。各桁は `0` か先頭が 0 でない数字の並び。足りない桁は 0。
-- 組み込みプラグインは置き換えない。無効にしていたプラグインは無効のまま。
-- 入れ替えは `LiveFolderPluginStore.directory`（`<data>/LiveFolderPlugins`）の中だけで行う。
-- `scripts/test.sh` と `scripts/coverage.py`（変更行の 70 %、CraCore 85 %）が通ること。
+- 実装はPRブランチ `plugin-update` にcommitする。`docs/superpowers/` はPRブランチへ入れない。
+- CraCoreはAppKit、SwiftUI、CraEngineをimportしない。
+- 人が読む文は `L10n.tr("…")` を通す。
+- 組み込みプラグインは置き換えない。無効にしていたプラグインは無効のままにする。
+- インストールしたプラグインの実効権限は、保存済み `sessionOrigins` と現在のmanifestおよびsettingsから計算したoriginの共通部分を越えない。
+- 置き換えと回復は `LiveFolderPluginStore.directory` の中だけで行う。
+- 更新対象の全フォルダーを事前計算できなければ、ファイルに触る前に更新を拒否する。
+- 更新中の失敗は旧版と旧originへ戻す。ロールバック失敗だけは回復用ファイルを残し、専用エラーで場所を伝える。
+- 新しい製品コードは失敗するテストを先に実行してから書く。
+- `scripts/l10n.py check`、`scripts/test.sh`、`scripts/coverage.py`（変更行70%、CraCore 85%）を通す。
 
 ## Review Focus
 
-- `1.2` と `1.2.0`、`1.10` と `1.9` のように、文字列の比較と数の比較で答えが変わる版。Task 1 のテストで固定する。
-- 新しい版のほうが `sessionOrigins` が少ない、または書き方だけ違う（`https://example.com` と `https://example.com:443`）場合に、増えたと数えないこと。Task 1 のテストで固定する。
-- 入れ替えの途中（新しい版の移動）で失敗しても、`<id>` に古い版が戻り、`.replaced-*` が残らないこと。Task 3 のテストで固定する。
-- 入力欄（`sessionSetting`）のあるフォルダーで origin を計算し直したとき、入力したアドレスの origin が消えないこと。Task 2 のテストで固定する。
-- 断る結果で、ダイアログを出さずペインの注記に文面が出ること。Task 5 の手動確認で見る。
+- ロード済みmanifestがA+Bでも、フォルダーの保存済み同意がAなら、A+Bの新版はBを確認画面へ出す。Task 7で固定する。
+- 複数フォルダーの保存済み同意が異なる場合、どれかのフォルダーへ新しく付与するoriginを重複なくすべて表示する。Task 7で固定する。
+- setup addressが欠けたフォルダーが1つでもあれば、置換前に更新を拒否し、古い権限を残したまま新版を動かさない。Task 7とTask 10で固定する。
+- ファイルとsidebar.jsonの片方だけが新しくても、実効権限は新旧の共通部分を越えず、未完了ジャーナルから旧版と旧originへ戻る。Task 7、Task 8、Task 9で固定する。
+- 確認後に旧パッケージ、ZIP、フォルダー設定、または保存済み同意が変わったら、置換前に止める。Task 10で固定する。
 
 ---
 
-### Task 1: 更新の判断（CraCore）
+### Task 1: 更新の判断（完了済み・Task 7で置き換えるため再実行しない）
+
+`86f10dcbc` までに初版を実装済みである。manifest同士だけで `addedOrigins` を決める部分はTask 7で置き換える。
+
+### Task 2: フォルダーのorigin（完了済み・Task 7で置き換えるため再実行しない）
+
+`c75abb887` までに初版を実装済みである。計算失敗をフォルダー単位で無視する挙動はTask 7で廃止する。
+
+### Task 3: 入れ替えと巻き戻し（完了済み・Task 8で置き換えるため再実行しない）
+
+`86f10dcbc` までに初版を実装済みである。1回で確定する `replace` はTask 8の開始・確定・ロールバック型へ置き換える。
+
+### Task 4: ストアの更新（完了済み・Task 9とTask 10で置き換えるため再実行しない）
+
+`097f05630` までに初版を実装済みである。ロード失敗と保存失敗を戻せない更新順序はTask 9とTask 10で置き換える。
+
+### Task 5: Add Plugin…の分岐とドキュメント（完了済み・Task 10とTask 11で修正するため再実行しない）
+
+`753269b35` までに初版を実装済みである。ダイアログは残し、確認値とエラー文をTask 10で修正する。
+
+### Task 6: 初版の検証（完了済み・修正版はTask 11で再検証するため再実行しない）
+
+初版の自動テスト、手動更新、サインイン済みフォルダーのタブ保持、多言語レイアウト確認まで完了している。修正版はTask 11の項目を追加して再検証する。
+
+---
+
+### Task 7: 保存済み同意を基準に更新を判断し、実効権限を狭い側へ倒す
 
 **Files:**
-- Create: `Packages/CraCore/Sources/CraCore/LiveFolderPluginInstallPlan.swift`
-- Create: `Packages/CraCore/Tests/CraCoreTests/LiveFolderPluginInstallPlanTests.swift`
+- Modify: `Packages/CraCore/Sources/CraCore/LiveFolderPluginInstallPlan.swift`
+- Modify: `Packages/CraCore/Sources/CraCore/LiveFolderPluginConfiguration.swift`
+- Modify: `Packages/CraCore/Sources/CraCore/LiveFolderPluginPackage.swift`
+- Modify: `Packages/CraCore/Tests/CraCoreTests/LiveFolderPluginInstallPlanTests.swift`
+- Modify: `Packages/CraCore/Tests/CraCoreTests/LiveFolderPluginSessionOriginsTests.swift`
+- Modify: `Packages/CraCore/Tests/CraCoreTests/LiveFolderPluginTests.swift`
 
 **Interfaces:**
-- Produces:
-  - `public enum LiveFolderPluginInstallPlan: Equatable { case install, update(addedOrigins: [String]), builtIn, sameVersion, olderVersion, incomparable, setupChanged }`
-  - `public init(installing new: LiveFolderPluginManifest, installed: LiveFolderPluginManifest?, installedIsBuiltIn: Bool)`
-  - `public static func compareVersions(_ a: String, _ b: String) -> ComparisonResult?`（比べられなければ nil）
-  - `public func refusal(name: String, version: String, installedVersion: String) -> (title: String, message: String)?`（`builtIn`、`sameVersion`、`olderVersion`、`incomparable`、`setupChanged` で値、`install` と `update` で nil）
+- Produces: `public struct LiveFolderPluginUpdate: Equatable, Sendable` with `addedOrigins: [String]`, `sessionOrigins: [UUID: [String]]`, `installedManifest: LiveFolderPluginManifest`, and `installingManifest: LiveFolderPluginManifest`.
+- Changes: `LiveFolderPluginInstallPlan.update(addedOrigins:)` to `case update(LiveFolderPluginUpdate)` and adds `case folderSetupInvalid`.
+- Changes: `LiveFolderPluginInstallPlan.init(installing:installed:installedIsBuiltIn:folders:)`, where `folders: [UUID: LiveFolderPluginConfiguration] = [:]`.
+- Changes: `LiveFolderPluginConfiguration.allowedOrigins(_:bundled:) throws -> [String]`.
+- Changes: `LiveFolderPluginPackage` to conform to `Equatable`; equality includes `directory`, `manifest`, and `script`.
 
-- [ ] **Step 1: 失敗するテストを書く**
+- [ ] **Step 1: Write failing planner tests**
 
-manifest は `manifest(id:version:origins:setting:)` という小さなヘルパーで JSON から作る（既存の `LiveFolderPluginTests` と同じく `JSONDecoder` で `LiveFolderPluginManifest` を作る）。
+Add tests with these assertions. Use the existing manifest helper and fixed UUIDs.
 
 ```swift
-@Test(arguments: [
-    ("1", "1", ComparisonResult.orderedSame), ("1.2", "1.2.0", .orderedSame), ("1.10", "1.9", .orderedDescending),
-    ("1.0.1", "1.1", .orderedAscending), ("2", "10", .orderedAscending), ("0.9.9", "1", .orderedAscending),
-])
-func comparesVersionsAsNumbers(a: String, b: String, expected: ComparisonResult) {
-    #expect(LiveFolderPluginInstallPlan.compareVersions(a, b) == expected)
+@Test func asksForAnOriginMissingFromTheFoldersSavedConsent() throws {
+    let id = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+    let old = manifest(version: "1", origins: ["https://a.example", "https://b.example"])
+    let new = manifest(version: "2", origins: ["https://a.example", "https://b.example"])
+    let folder = LiveFolderPluginConfiguration(id: "example", settings: [:], filters: [], sessionOrigins: ["https://a.example"])
+    let plan = LiveFolderPluginInstallPlan(installing: new, installed: old, installedIsBuiltIn: false, folders: [id: folder])
+    #expect(plan == .update(LiveFolderPluginUpdate(addedOrigins: ["https://b.example"], sessionOrigins: [id: ["https://a.example", "https://b.example"]], installedManifest: old, installingManifest: new)))
 }
 
-@Test(arguments: ["", "1.", ".1", "1..2", "01", "1.02", "1.0-beta", "v1", "1.a", " 1"])
-func refusesToCompareOtherVersionForms(version: String) {
-    #expect(LiveFolderPluginInstallPlan.compareVersions(version, "1") == nil)
-    #expect(LiveFolderPluginInstallPlan.compareVersions("1", version) == nil)
+@Test func combinesWhatEachFolderHasNotAccepted() throws {
+    let first = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+    let second = UUID(uuidString: "00000000-0000-0000-0000-000000000002")!
+    let old = manifest(version: "1", origins: ["https://a.example", "https://b.example"])
+    let new = manifest(version: "2", origins: ["https://a.example", "https://b.example", "https://c.example"])
+    let folders = [
+        first: LiveFolderPluginConfiguration(id: "example", settings: [:], filters: [], sessionOrigins: ["https://a.example"]),
+        second: LiveFolderPluginConfiguration(id: "example", settings: [:], filters: [], sessionOrigins: ["https://b.example"]),
+    ]
+    let plan = LiveFolderPluginInstallPlan(installing: new, installed: old, installedIsBuiltIn: false, folders: folders)
+    let expected = ["https://a.example", "https://b.example", "https://c.example"]
+    #expect(plan == .update(LiveFolderPluginUpdate(addedOrigins: expected, sessionOrigins: [first: expected, second: expected], installedManifest: old, installingManifest: new)))
 }
 
-@Test func plansEachCase() {
-    let old = manifest(version: "1.0.0", origins: ["https://github.com"])
-    #expect(LiveFolderPluginInstallPlan(installing: old, installed: nil, installedIsBuiltIn: false) == .install)
-    #expect(LiveFolderPluginInstallPlan(installing: manifest(version: "1.1.0", origins: ["https://github.com"]),
-        installed: old, installedIsBuiltIn: false) == .update(addedOrigins: []))
-    #expect(LiveFolderPluginInstallPlan(installing: manifest(version: "1.1.0", origins: ["https://github.com:443", "https://api.github.com"]),
-        installed: old, installedIsBuiltIn: false) == .update(addedOrigins: ["https://api.github.com"]))
-    #expect(LiveFolderPluginInstallPlan(installing: manifest(version: "1.1.0", origins: []),
-        installed: old, installedIsBuiltIn: false) == .update(addedOrigins: []))
-    #expect(LiveFolderPluginInstallPlan(installing: manifest(version: "2"), installed: old, installedIsBuiltIn: true) == .builtIn)
-    #expect(LiveFolderPluginInstallPlan(installing: manifest(version: "1.0"), installed: old, installedIsBuiltIn: false) == .sameVersion)
-    #expect(LiveFolderPluginInstallPlan(installing: manifest(version: "0.9"), installed: old, installedIsBuiltIn: false) == .olderVersion)
-    #expect(LiveFolderPluginInstallPlan(installing: manifest(version: "1.1-beta"), installed: old, installedIsBuiltIn: false) == .incomparable)
+@Test func listsTypedOriginsAfterManifestOriginsInStableOrder() throws {
+    let first = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+    let second = UUID(uuidString: "00000000-0000-0000-0000-000000000002")!
+    let old = manifest(version: "1", setting: "server")
+    let new = manifest(version: "2", origins: ["https://api.example"], setting: "server")
+    let folders = [
+        first: LiveFolderPluginConfiguration(id: "example", settings: ["server": "https://z.example/path"], filters: [], sessionOrigins: []),
+        second: LiveFolderPluginConfiguration(id: "example", settings: ["server": "https://a.example/path"], filters: [], sessionOrigins: []),
+    ]
+    let plan = LiveFolderPluginInstallPlan(installing: new, installed: old, installedIsBuiltIn: false, folders: folders)
+    guard case .update(let update) = plan else { return Issue.record("Expected update") }
+    #expect(update.addedOrigins == ["https://api.example", "https://a.example", "https://z.example"])
 }
 
-@Test func treatsAnAddedOrRenamedSetupAsChanged() {
-    let none = manifest(version: "1")
-    let server = manifest(version: "1", setting: "server")
-    #expect(LiveFolderPluginInstallPlan(installing: manifest(version: "2", setting: "server"), installed: none, installedIsBuiltIn: false) == .setupChanged)
-    #expect(LiveFolderPluginInstallPlan(installing: manifest(version: "2", setting: "host"), installed: server, installedIsBuiltIn: false) == .setupChanged)
-    #expect(LiveFolderPluginInstallPlan(installing: manifest(version: "2", setting: "server"), installed: server, installedIsBuiltIn: false) == .update(addedOrigins: []))
-    #expect(LiveFolderPluginInstallPlan(installing: manifest(version: "2"), installed: server, installedIsBuiltIn: false) == .update(addedOrigins: []))
-}
-
-@Test func refusalsSayWhatToDo() {
-    let older = LiveFolderPluginInstallPlan.olderVersion.refusal(name: "GitHub Search", version: "1.0.0", installedVersion: "1.1.0")
-    #expect(older?.message == "Version 1.1.0 of “GitHub Search” is already installed, which is newer. To use version 1.0.0 instead, remove the plugin, then add this version.")
-    let incomparable = LiveFolderPluginInstallPlan.incomparable.refusal(name: "GitHub Search", version: "1.0-beta", installedVersion: "1.0.0")
-    #expect(incomparable?.message == "Cra can’t tell whether version 1.0-beta of “GitHub Search” is newer than the installed 1.0.0. To use it anyway, remove the plugin, then add this version.")
-    let setup = LiveFolderPluginInstallPlan.setupChanged.refusal(name: "GitHub Search", version: "1.1.0", installedVersion: "1.0.0")
-    #expect(setup?.title == "Can’t update “GitHub Search”")
-    #expect(setup?.message == "Version 1.1.0 sets up its folders differently, so your current “GitHub Search” folders wouldn’t work with it. To use it, delete those folders, remove the plugin, add version 1.1.0, and create the folders again.")
-    #expect(LiveFolderPluginInstallPlan.sameVersion.refusal(name: "GitHub Search", version: "1.0.0", installedVersion: "1.0.0")?.message
-        == "Version 1.0.0 of “GitHub Search” is already installed.")
-    #expect(LiveFolderPluginInstallPlan.builtIn.refusal(name: "GitHub", version: "2", installedVersion: "1.0.1")?.message
-        == "“GitHub” comes with Cra and can’t be replaced.")
-    #expect(LiveFolderPluginInstallPlan.install.refusal(name: "X", version: "1", installedVersion: "1") == nil)
-    #expect(LiveFolderPluginInstallPlan.update(addedOrigins: []).refusal(name: "X", version: "2", installedVersion: "1") == nil)
+@Test func refusesTheWholeUpdateWhenOneFolderSetupIsInvalid() throws {
+    let valid = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+    let broken = UUID(uuidString: "00000000-0000-0000-0000-000000000002")!
+    let old = manifest(version: "1", setting: "server")
+    let new = manifest(version: "2", setting: "server")
+    let folders = [
+        valid: LiveFolderPluginConfiguration(id: "example", settings: ["server": "https://a.example/path"], filters: [], sessionOrigins: ["https://a.example"]),
+        broken: LiveFolderPluginConfiguration(id: "example", settings: [:], filters: [], sessionOrigins: ["https://b.example"]),
+    ]
+    let plan = LiveFolderPluginInstallPlan(installing: new, installed: old, installedIsBuiltIn: false, folders: folders)
+    #expect(plan == .folderSetupInvalid)
 }
 ```
 
-`sameVersion`、`builtIn`、`olderVersion`、`incomparable` のタイトルは「Can’t update “<name>”」で、`sameVersion` と `builtIn` の本文は上のとおり（spec に無い 2 つはこの計画で決める）。
-
-- [ ] **Step 2: 失敗を確かめる**
+- [ ] **Step 2: Run the planner tests and verify RED**
 
 Run: `swift test --package-path Packages/CraCore --filter LiveFolderPluginInstallPlanTests`
-Expected: コンパイルエラー（`LiveFolderPluginInstallPlan` が無い）
 
-- [ ] **Step 3: 実装する**
+Expected: compile failure because `LiveFolderPluginUpdate`, `folderSetupInvalid`, and the `folders:` initializer do not exist.
 
-判断の順序: 同じ `id` が無ければ `install`、組み込みなら `builtIn`、版を比べられなければ `incomparable`、同じなら `sameVersion`、古ければ `olderVersion`、`sessionSetting` が付いた・変わったなら `setupChanged`、それ以外は `update`。`addedOrigins` は `LiveFolderSessionOrigin` で両側を正規化して差を取り、新しい manifest の書き方と順序で返す（正規化できない値は manifest の `validate()` が先に弾くので来ない）。`LiveFolderSessionOrigin` が `Hashable` なのでそのまま集合にできる。
+- [ ] **Step 3: Implement the planner types and folder-based calculation**
 
-- [ ] **Step 4: 通ることを確かめる** — 同じコマンドで PASS
+For every matching folder, call `LiveFolderPluginConfiguration.origins(for:settings:)`; if any call throws, return `.folderSetupInvalid`. Compute each target map before returning `.update`. Compute `addedOrigins` against each folder's normalized saved `sessionOrigins`; emit manifest origins in manifest order, then normalized `sessionSetting` origins in lexical order, with duplicates removed. With no matching folders, compare new and installed manifest origins as before.
 
-- [ ] **Step 5: コミット** — `Live folder plugins: decide whether a ZIP updates the installed plugin`
+- [ ] **Step 4: Run the planner tests and verify GREEN**
 
-### Task 2: フォルダーの origin（CraCore）
+Run: `swift test --package-path Packages/CraCore --filter LiveFolderPluginInstallPlanTests`
 
-**Files:**
-- Modify: `Packages/CraCore/Sources/CraCore/LiveFolderPluginConfiguration.swift`
-- Modify: `Sources/Cra/Services/LiveFolderManager.swift`（`configuration(entry:settings:filters:state:)`）
-- Test: `Packages/CraCore/Tests/CraCoreTests/LiveFolderPluginTests.swift`
+Expected: PASS.
 
-**Interfaces:**
-- Produces: `public static func origins(for manifest: LiveFolderPluginManifest, settings: [String: String]) throws -> [String]`（`LiveFolderPluginConfiguration` の static）。今の `LiveFolderManager.configuration` の計算をそのまま移す: manifest の `sessionOrigins` に、`sessionSetting` があればその設定値の origin（user・password を拒み、path・query・fragment を外し、`LiveFolderSessionOrigin` で確かめる）を足す。値が無ければ `invalidManifest("Missing session address")`、origin にならなければ `invalidManifest("Invalid session address")`。
-
-- [ ] **Step 1: 失敗するテストを書く**
+- [ ] **Step 5: Write failing effective-permission tests**
 
 ```swift
-@Test func folderOriginsComeFromTheManifestAndTheSetupAddress() throws {
-    let plain = manifest(version: "1", origins: ["https://github.com", "https://api.github.com"])
-    #expect(try LiveFolderPluginConfiguration.origins(for: plain, settings: [:]) == ["https://github.com", "https://api.github.com"])
-    let jira = manifest(version: "1", origins: [], setting: "server")
-    #expect(try LiveFolderPluginConfiguration.origins(for: jira, settings: ["server": "https://jira.example.com:8443/jira?x=1#y"])
-        == ["https://jira.example.com:8443"])
+@Test func anInstalledPluginGetsOnlyOriginsInBothTheReceiptAndCurrentSetup() throws {
+    let manifest = manifest(version: "2", origins: ["https://kept.example", "https://new.example"])
+    let folder = LiveFolderPluginConfiguration(id: "example", settings: [:], filters: [], sessionOrigins: ["https://old.example", "https://kept.example"])
+    #expect(try folder.allowedOrigins(manifest, bundled: false) == ["https://kept.example"])
+}
+
+@Test func anInstalledPluginWithBrokenSetupGetsNoOrigins() throws {
+    let manifest = manifest(version: "2", origins: [], setting: "server")
+    let folder = LiveFolderPluginConfiguration(id: "example", settings: [:], filters: [], sessionOrigins: ["https://old.example"])
     #expect(throws: LiveFolderPluginError.invalidManifest("Missing session address")) {
-        try LiveFolderPluginConfiguration.origins(for: jira, settings: [:]) }
-    #expect(throws: LiveFolderPluginError.invalidManifest("Missing session address")) {
-        try LiveFolderPluginConfiguration.origins(for: jira, settings: ["server": "https://user:pw@jira.example.com"]) }
+        try folder.allowedOrigins(manifest, bundled: false)
+    }
 }
 ```
 
-user・password 付きのアドレスは、今のコードと同じく `Missing session address` になる（`guard` が値の欠落と同じ枝で拒む）。挙動は変えない。
+Keep the existing bundled-plugin assertions unchanged except for `try`.
 
-- [ ] **Step 2: 失敗を確かめる** — `swift test --package-path Packages/CraCore --filter folderOriginsComeFromTheManifestAndTheSetupAddress` → コンパイルエラー
+- [ ] **Step 6: Run the effective-permission tests and verify RED**
 
-- [ ] **Step 3: 実装し、`LiveFolderManager.configuration` がこれを呼ぶように変える**
+Run: `swift test --package-path Packages/CraCore --filter LiveFolderPluginTests`
 
-- [ ] **Step 4: CraCore のテストと `bash scripts/test-store.sh` が通ることを確かめる**
+Expected: the non-bundled intersection assertion fails because current code returns the whole saved list.
 
-- [ ] **Step 5: コミット** — `Live folder plugins: work out a folder's sites in CraCore`
+- [ ] **Step 7: Implement fail-closed effective permissions and package equality**
 
-### Task 3: 入れ替えと巻き戻し（CraCore）
+For a non-bundled plugin, calculate current origins from manifest and settings, normalize them, then preserve only saved `sessionOrigins` present in that normalized set. For a bundled plugin, retain the existing additive behavior. Add synthesized `Equatable` conformance to `LiveFolderPluginPackage`.
+
+- [ ] **Step 8: Run all Task 7 tests**
+
+Run: `swift test --package-path Packages/CraCore --filter 'LiveFolderPlugin(InstallPlan|SessionOrigins|Tests)'`
+
+Expected: PASS.
+
+- [ ] **Step 9: Commit Task 7**
+
+```bash
+git add Packages/CraCore/Sources/CraCore/LiveFolderPluginInstallPlan.swift Packages/CraCore/Sources/CraCore/LiveFolderPluginConfiguration.swift Packages/CraCore/Sources/CraCore/LiveFolderPluginPackage.swift Packages/CraCore/Tests/CraCoreTests/LiveFolderPluginInstallPlanTests.swift Packages/CraCore/Tests/CraCoreTests/LiveFolderPluginSessionOriginsTests.swift Packages/CraCore/Tests/CraCoreTests/LiveFolderPluginTests.swift
+git commit -m "Live folder plugins: base updates on saved consent"
+```
+
+### Task 8: ファイル置換を開始・確定・回復へ分ける
 
 **Files:**
-- Create: `Packages/CraCore/Sources/CraCore/LiveFolderPluginInstaller.swift`
-- Create: `Packages/CraCore/Tests/CraCoreTests/LiveFolderPluginInstallerTests.swift`
+- Modify: `Packages/CraCore/Sources/CraCore/LiveFolderPluginInstaller.swift`
+- Modify: `Packages/CraCore/Tests/CraCoreTests/LiveFolderPluginInstallerTests.swift`
 
 **Interfaces:**
-- Produces: `public enum LiveFolderPluginInstaller { public static func replace(installed: URL, with source: URL, fileManager: FileManager = .default, move: (URL, URL) throws -> Void = { try FileManager.default.moveItem(at: $0, to: $1) }) throws }`。`installed` は `<dir>/<id>`、作業用の名前は同じ親に `.install-<UUID>` と `.replaced-<UUID>`。`move` は 3 回呼ばれる順（新しい版を作業用から本番へ、古い版を退避、巻き戻し）が決まっているので、テストはそこで失敗させる。
+- Produces: `public final class LiveFolderPluginReplacement` with `installed: URL`, `backup: URL`, `marker: URL`, `func commit()`, and `func rollback() throws`.
+- Produces: `LiveFolderPluginInstaller.beginReplacing(installed:with:move:) throws -> LiveFolderPluginReplacement`.
+- Produces: `LiveFolderPluginInstaller.rollbackPending(installed:) throws`, which reads the marker for that installed path and restores its backup.
+- Produces: `LiveFolderPluginInstaller.recover(in:) throws`, which removes abandoned staging copies, restores a backup when the installed directory is absent, and removes a backup when the installed directory exists and no app journal remains.
+- Produces: `LiveFolderPluginReplacementError.rollbackFailed(primary:recovery:backup:)`, a `LocalizedError` whose description names `backup.path`.
+- Removes: the one-shot `replace(installed:with:move:)` API after callers move to the new API.
 
-- [ ] **Step 1: 失敗するテストを書く**
-
-一時ディレクトリに `old/<id>/main.js`（中身 `"old"`）と、新しい版のディレクトリ（中身 `"new"`）を作る。
+- [ ] **Step 1: Write failing replacement-lifetime tests**
 
 ```swift
-@Test func replacesThePluginAndLeavesNoWorkingCopies() throws {
-    try LiveFolderPluginInstaller.replace(installed: installed, with: source)
-    #expect(try String(contentsOf: installed.appendingPathComponent("main.js")) == "new")
-    #expect(try leftovers(in: installed.deletingLastPathComponent()) == [])   // no .install-* or .replaced-*
-    #expect(FileManager.default.fileExists(atPath: source.path))             // the source is copied, not moved
+@Test func keepsTheOldCopyUntilCommit() throws {
+    let replacement = try LiveFolderPluginInstaller.beginReplacing(installed: installed, with: source)
+    #expect(try contents(installed) == "new")
+    #expect(try contents(replacement.backup) == "old")
+    replacement.commit()
+    #expect(!FileManager.default.fileExists(atPath: replacement.backup.path))
+    #expect(!FileManager.default.fileExists(atPath: replacement.marker.path))
 }
 
-@Test func keepsTheOldPluginWhenTheNewOneCannotBeMovedIn() throws {
-    var calls = 0
-    #expect(throws: (any Error).self) {
-        try LiveFolderPluginInstaller.replace(installed: installed, with: source, move: { from, to in
-            calls += 1
-            if to == installed && from.lastPathComponent.hasPrefix(".install-") { throw CocoaError(.fileWriteUnknown) }
-            try FileManager.default.moveItem(at: from, to: to)
-        })
-    }
-    #expect(try String(contentsOf: installed.appendingPathComponent("main.js")) == "old")
-    #expect(try leftovers(in: installed.deletingLastPathComponent()) == [])
-}
-
-@Test func keepsTheOldPluginWhenTheSourceIsMissing() throws {
-    #expect(throws: (any Error).self) {
-        try LiveFolderPluginInstaller.replace(installed: installed, with: source.appendingPathComponent("missing"))
-    }
-    #expect(try String(contentsOf: installed.appendingPathComponent("main.js")) == "old")
-    #expect(try leftovers(in: installed.deletingLastPathComponent()) == [])
+@Test func rollbackRestoresTheOldCopy() throws {
+    let replacement = try LiveFolderPluginInstaller.beginReplacing(installed: installed, with: source)
+    try replacement.rollback()
+    #expect(try contents(installed) == "old")
+    #expect(leftovers(in: parent).isEmpty)
 }
 ```
 
-- [ ] **Step 2: 失敗を確かめる** — `swift test --package-path Packages/CraCore --filter LiveFolderPluginInstallerTests` → コンパイルエラー
+- [ ] **Step 2: Run replacement tests and verify RED**
 
-- [ ] **Step 3: 実装する**（spec の 1〜4 の順。作業用ディレクトリは `defer` で消す。巻き戻しにも失敗したら、両方のエラーのうち最初のものを投げ、`.replaced-*` は残して消さない）
+Run: `swift test --package-path Packages/CraCore --filter LiveFolderPluginInstallerTests`
 
-- [ ] **Step 4: 通ることを確かめる**
+Expected: compile failure because `beginReplacing` and `LiveFolderPluginReplacement` do not exist.
 
-- [ ] **Step 5: コミット** — `Live folder plugins: replace an installed plugin, or put the old one back`
+- [ ] **Step 3: Implement begin, commit, rollback, and the atomic marker**
 
-### Task 4: ストアの更新（アプリ）
+Write the recovery marker before moving the old directory. Keep the backup and marker after a successful begin. `commit()` removes the backup and marker. `rollback()` removes the new installed directory, restores the backup, and removes the marker. A rollback failure throws both errors and leaves the backup and marker.
+
+- [ ] **Step 4: Run replacement tests and verify GREEN**
+
+Run the command from Step 2. Expected: PASS.
+
+- [ ] **Step 5: Write failing crash-recovery tests**
+
+Add tests for these real filesystem states:
+
+```swift
+@Test func recoveryRestoresABackupWhenInstalledIsAbsent() throws {
+    let replacement = try LiveFolderPluginInstaller.beginReplacing(installed: installed, with: source)
+    try FileManager.default.removeItem(at: installed)
+    try LiveFolderPluginInstaller.rollbackPending(installed: replacement.installed)
+    #expect(try contents(installed) == "old")
+    #expect(leftovers(in: parent).isEmpty)
+}
+
+@Test func recoveryCommitsWhenInstalledAndBackupBothExist() throws {
+    _ = try LiveFolderPluginInstaller.beginReplacing(installed: installed, with: source)
+    try LiveFolderPluginInstaller.recover(in: parent)
+    #expect(try contents(installed) == "new")
+    #expect(leftovers(in: parent).isEmpty)
+}
+
+@Test func recoveryRemovesAnAbandonedStagingCopy() throws {
+    let replacement = try LiveFolderPluginInstaller.beginReplacing(installed: installed, with: source)
+    try replacement.rollback()
+    try FileManager.default.createDirectory(at: parent.appendingPathComponent(".install-abandoned"), withIntermediateDirectories: false)
+    try LiveFolderPluginInstaller.recover(in: parent)
+    #expect(try contents(installed) == "old")
+    #expect(leftovers(in: parent).isEmpty)
+}
+
+@Test func rollbackFailureReportsTheBackup() throws {
+    var movesToInstalled = 0
+    let replacement = try LiveFolderPluginInstaller.beginReplacing(installed: installed, with: source, move: { from, to in
+        if to == installed {
+            movesToInstalled += 1
+            if movesToInstalled == 2 { throw CocoaError(.fileWriteUnknown) }
+        }
+        try FileManager.default.moveItem(at: from, to: to)
+    })
+    do {
+        try replacement.rollback()
+        Issue.record("Expected rollback to fail")
+    } catch let error as LiveFolderPluginReplacementError {
+        #expect(error.backup == replacement.backup)
+        #expect(error.errorDescription?.contains(replacement.backup.path) == true)
+        #expect(FileManager.default.fileExists(atPath: replacement.backup.path))
+    }
+}
+```
+
+- [ ] **Step 6: Run recovery tests and verify RED**
+
+Run the command from Step 2. Expected: compile failure because `recover(in:)` and `rollbackFailed` do not exist.
+
+- [ ] **Step 7: Implement recovery and rollback error reporting**
+
+The marker records installed, staged, and backup basenames. Reject marker paths that escape its parent. Process each marker independently and leave it in place when recovery fails.
+
+- [ ] **Step 8: Run all installer tests**
+
+Run the command from Step 2. Expected: PASS.
+
+- [ ] **Step 9: Commit Task 8**
+
+```bash
+git add Packages/CraCore/Sources/CraCore/LiveFolderPluginInstaller.swift Packages/CraCore/Tests/CraCoreTests/LiveFolderPluginInstallerTests.swift
+git commit -m "Live folder plugins: keep updates recoverable until commit"
+```
+
+### Task 9: 更新ジャーナルとオーケストレーター
+
+**Files:**
+- Create: `Sources/Cra/Services/LiveFolderPluginUpdate.swift`
+- Create: `Tests/LiveFolderPluginUpdateTests.swift`
+- Create: `scripts/test-plugin-update.sh`
+- Modify: `scripts/test.sh`
+
+**Interfaces:**
+- Produces: `struct LiveFolderPluginUpdateJournal: Codable, Equatable` with `pluginID: String`, `installedDirectory: URL`, and `oldSessionOrigins: [UUID: [String]]`.
+- Produces: `final class LiveFolderPluginUpdateOperation` with `typealias Origins = [UUID: [String]]`, `typealias ApplyOrigins = (Origins) -> Void`, `typealias BeginReplacement = (URL, URL) throws -> LiveFolderPluginReplacement`, `typealias Load = () async throws -> Void`, `typealias SaveOrigins = () throws -> Void`, and `typealias ReadOrigins = () -> Origins`.
+- Produces initializer: `init(pluginID: String, installed: URL, source: URL, journalURL: URL, readOrigins: @escaping ReadOrigins, applyOrigins: @escaping ApplyOrigins, saveOrigins: @escaping SaveOrigins, loadNew: @escaping Load, loadOld: @escaping Load, beginReplacement: @escaping BeginReplacement = { try LiveFolderPluginInstaller.beginReplacing(installed: $0, with: $1) })`.
+- Produces: `func run(newOrigins: Origins) async throws` and `func recoverIfNeeded() async throws`.
+- The `beginReplacement` parameter exists only to force rollback failures in the production orchestration test; normal callers use the real installer default.
+- The journal is written atomically before replacement begins. It is removed synchronously only after the new package loads and new origins are synchronously saved. Removing it is the commit point.
+
+- [ ] **Step 1: Create the harness and write the failing successful-update test**
+
+`scripts/test-plugin-update.sh` compiles CraCore, `Sources/Cra/Services/LiveFolderPluginUpdate.swift`, and `Tests/LiveFolderPluginUpdateTests.swift` into a temporary binary. Define a `Fixture` that creates `installed/main.js` containing `old`, `source/main.js` containing `new`, `origins.json` containing the old map, and an operation whose read/apply/save closures use that real JSON file. It exposes `installedContents`, `persistedOrigins`, `leftovers`, and flags that make `loadNew` or `saveOrigins` throw.
+
+```swift
+func successfulUpdateCommitsFilesAndOrigins() async throws {
+    let fixture = try Fixture(oldOrigins: [fixtureFolder: ["https://a.example"]])
+    let newOrigins = [fixtureFolder: ["https://a.example", "https://b.example"]]
+    try await fixture.operation.run(newOrigins: newOrigins)
+    expectEqual(try fixture.installedContents(), "new")
+    expectEqual(try fixture.persistedOrigins(), newOrigins)
+    expect(fixture.leftovers().isEmpty)
+    expect(!FileManager.default.fileExists(atPath: fixture.journalURL.path))
+}
+```
+
+- [ ] **Step 2: Run the harness and verify RED**
+
+Run: `scripts/test-plugin-update.sh`
+
+Expected: compile failure because `LiveFolderPluginUpdateOperation` does not exist.
+
+- [ ] **Step 3: Implement the successful orchestration path**
+
+The production file imports Foundation and CraCore only. The operation writes the journal, begins replacement, loads the expected package, applies and saves new origins, removes the journal, and commits the replacement in that order.
+
+- [ ] **Step 4: Run the harness and verify GREEN**
+
+Run the command from Step 2. Expected: the successful-update test passes.
+
+- [ ] **Step 5: Write failing rollback and recovery tests**
+
+Add one test per behavior:
+
+```swift
+func loadFailureRestoresFilesAndOrigins() async throws {
+    let fixture = try Fixture(oldOrigins: oldOrigins)
+    fixture.failLoadNew = true
+    await expectThrows { try await fixture.operation.run(newOrigins: newOrigins) }
+    expectEqual(try fixture.installedContents(), "old")
+    expectEqual(try fixture.persistedOrigins(), oldOrigins)
+    expect(fixture.leftovers().isEmpty)
+}
+
+func saveFailureRestoresFilesAndOrigins() async throws {
+    let fixture = try Fixture(oldOrigins: oldOrigins)
+    fixture.failNextSave = true
+    await expectThrows { try await fixture.operation.run(newOrigins: newOrigins) }
+    expectEqual(try fixture.installedContents(), "old")
+    expectEqual(try fixture.persistedOrigins(), oldOrigins)
+    expect(fixture.leftovers().isEmpty)
+}
+
+func rollbackFailureKeepsRecoveryFilesAndNamesTheirLocation() async throws {
+    let fixture = try Fixture(oldOrigins: oldOrigins, failRollback: true)
+    let error = await expectError { try await fixture.operation.run(newOrigins: newOrigins) }
+    expect(error.localizedDescription.contains(fixture.pluginRoot.path))
+    expect(fixture.leftovers().contains { $0.hasPrefix(".replaced-") })
+    expect(FileManager.default.fileExists(atPath: fixture.journalURL.path))
+}
+
+func aJournalLeftBeforeCommitRestoresFilesAndOrigins() async throws {
+    let fixture = try Fixture.interruptedAfterReplacement(oldOrigins: oldOrigins, newOrigins: newOrigins)
+    try await fixture.operation.recoverIfNeeded()
+    expectEqual(try fixture.installedContents(), "old")
+    expectEqual(try fixture.persistedOrigins(), oldOrigins)
+    expect(fixture.leftovers().isEmpty)
+}
+
+func aMarkerLeftAfterJournalRemovalCommitsTheNewFiles() async throws {
+    let fixture = try Fixture.interruptedAfterJournalRemoval(oldOrigins: oldOrigins, newOrigins: newOrigins)
+    try await fixture.operation.recoverIfNeeded()
+    expectEqual(try fixture.installedContents(), "new")
+    expectEqual(try fixture.persistedOrigins(), newOrigins)
+    expect(fixture.leftovers().isEmpty)
+}
+```
+
+Each test asserts file contents, persisted origins, and exact presence or absence of journal, backup, and marker.
+
+- [ ] **Step 6: Run the harness and verify RED**
+
+Run the command from Step 2. Expected: at least the load-failure test leaves the new plugin or journal behind because rollback and recovery are not implemented.
+
+- [ ] **Step 7: Implement rollback and journal recovery**
+
+On failure, restore origins in memory, save them synchronously, roll back files, and reload the old package. Preserve both the primary and recovery errors. `recoverIfNeeded()` reads the journal, rolls files back, restores and saves old origins, removes the journal, then loads the old package. Without a journal, call `LiveFolderPluginInstaller.recover(in:)` to finish cleanup after the commit point.
+
+- [ ] **Step 8: Run the harness and add it to the suite**
+
+Run: `scripts/test-plugin-update.sh && scripts/test.sh`
+
+Expected: PASS, and `scripts/test.sh` invokes the new harness once.
+
+- [ ] **Step 9: Commit Task 9**
+
+```bash
+git add Sources/Cra/Services/LiveFolderPluginUpdate.swift Tests/LiveFolderPluginUpdateTests.swift scripts/test-plugin-update.sh scripts/test.sh
+git commit -m "Live folder plugins: recover interrupted updates"
+```
+
+### Task 10: ストアとダイアログを安全な更新経路へ接続する
 
 **Files:**
 - Modify: `Sources/Cra/Services/LiveFolderPluginStore.swift`
+- Modify: `Sources/Cra/Services/SidebarStore.swift`
+- Modify: `Sources/Cra/UI/Settings/PluginsPane.swift`
+- Modify: `Tests/LiveFolderPluginUpdateTests.swift`
 
 **Interfaces:**
-- Consumes: Task 1〜3 の型。
-- Produces: `func plan(for package: LiveFolderPluginPackage) -> LiveFolderPluginInstallPlan`（`packages` から同じ `id` を探し、`isBundled` を渡す）、`func update(_ directory: URL) async throws`。
+- Produces in the app layer: `struct LiveFolderPluginInstallConfirmation: Equatable` with `decision: LiveFolderPluginInstallPlan`, `installing: LiveFolderPluginPackage`, and `installed: LiveFolderPluginPackage?`.
+- Changes: `LiveFolderPluginStore.plan(for:) throws -> LiveFolderPluginInstallConfirmation`.
+- Changes: `LiveFolderPluginStore.update(_:confirmed:)` to accept `LiveFolderPluginInstallConfirmation`.
+- Produces: `SidebarStore.saveSidebarNow() -> Bool`, which calls `sidebarFile.saveNow(document)` and reports failure.
+- Produces: a store method that returns every plugin folder's current configuration and applies a complete `[UUID: [String]]` origin map without changing settings, filters, snapshots, or tabs.
 
-- [ ] **Step 1: `install` の確認部分（manifest、`needsBundledPackage`、`describe`、アイコン）を `private func verify(_ package:) async throws` に切り出し、`install` と `update` で使う**
+- [ ] **Step 1: Write failing confirmation-identity tests**
 
-- [ ] **Step 2: `update` を書く**
+Extend the harness around the production confirmation type and replanning function.
 
-`verify` → `plan(for:)` が `update` でなければ `invalidManifest` で止める（UI が先に止めるが、ストアも自分で確かめる）→ `LiveFolderPluginInstaller.replace(installed: Self.directory/<id>, with: directory)` → `reload()` → そのプラグインの全フォルダーについて `LiveFolderPluginConfiguration.origins(for: 新しい manifest, settings: フォルダーの settings)` で `sessionOrigins` を書き換える（`SidebarStore.updateLiveFolder`。計算に失敗したフォルダーは今の値のまま残して `cra.log` に書く）→ `LiveFolderManager.shared.refreshStale()`。
+```swift
+func changingTheInstalledScriptAfterConfirmationRefusesBeforeReplacement() throws {
+    let fixture = try StoreFixture()
+    let confirmation = try fixture.confirmation()
+    try fixture.writeInstalledScript("changed")
+    expectThrows { try fixture.reconfirm(confirmation) }
+    expectEqual(try fixture.installedContents(), "changed")
+    expectEqual(fixture.currentOrigins, fixture.oldOrigins)
+    expect(!FileManager.default.fileExists(atPath: fixture.journalURL.path))
+}
 
-- [ ] **Step 3: `scripts/test.sh` が通ることを確かめる**
+func changingTheIncomingScriptAfterConfirmationRefusesBeforeReplacement() throws {
+    let fixture = try StoreFixture()
+    let confirmation = try fixture.confirmation()
+    try fixture.writeIncomingScript("changed")
+    expectThrows { try fixture.reconfirm(confirmation) }
+    expectEqual(try fixture.installedContents(), "old")
+    expect(!FileManager.default.fileExists(atPath: fixture.journalURL.path))
+}
 
-- [ ] **Step 4: コミット** — `Live folder plugins: update an installed plugin in place`
+func changingFolderSettingsAfterConfirmationRefusesBeforeReplacement() throws {
+    let fixture = try StoreFixture()
+    let confirmation = try fixture.confirmation()
+    fixture.settings[fixtureFolder] = ["server": "https://changed.example"]
+    expectThrows { try fixture.reconfirm(confirmation) }
+    expectEqual(try fixture.installedContents(), "old")
+    expect(!FileManager.default.fileExists(atPath: fixture.journalURL.path))
+}
 
-### Task 5: Add Plugin… の分岐（アプリ）とドキュメント
+func changingSavedConsentAfterConfirmationRefusesBeforeReplacement() throws {
+    let fixture = try StoreFixture()
+    let confirmation = try fixture.confirmation()
+    fixture.currentOrigins[fixtureFolder] = ["https://changed.example"]
+    expectThrows { try fixture.reconfirm(confirmation) }
+    expectEqual(try fixture.installedContents(), "old")
+    expect(!FileManager.default.fileExists(atPath: fixture.journalURL.path))
+}
+```
+
+Each assertion verifies that the installed `main.js`, sidebar origins, and journal remain untouched.
+
+- [ ] **Step 2: Run the harness and verify RED**
+
+Run: `scripts/test-plugin-update.sh`
+
+Expected: compile failure because `LiveFolderPluginInstallConfirmation` does not exist.
+
+- [ ] **Step 3: Implement confirmation values and fresh replanning**
+
+`plan(for:)` collects current folders from `SidebarStore`, calls the CraCore planner, and keeps the new and installed packages. `update` reads both package directories again, rebuilds the confirmation from current folders, and compares the whole value before writing a journal or moving files.
+
+- [ ] **Step 4: Run the confirmation tests and verify GREEN**
+
+Run the command from Step 2. Expected: PASS.
+
+- [ ] **Step 5: Write failing store-orchestration tests**
+
+Add integration cases that use the production update operation and a SidebarStore-compatible test adapter:
+
+```swift
+func storeUpdatePreservesSettingsFiltersSnapshotsAndTabs() async throws {
+    let fixture = try StoreFixture.withFolderAndTabs()
+    let before = fixture.folderStateExceptOrigins
+    try await fixture.update()
+    expectEqual(fixture.folderStateExceptOrigins, before)
+    expectEqual(fixture.currentOrigins[fixtureFolder], fixture.expectedNewOrigins)
+}
+
+func storeUpdateRejectsOneMalformedFolderBeforeMovingFiles() async throws {
+    let fixture = try StoreFixture.withMalformedSecondFolder()
+    await expectThrows { try await fixture.update() }
+    expectEqual(try fixture.installedContents(), "old")
+    expectEqual(fixture.currentOrigins, fixture.oldOrigins)
+    expect(!FileManager.default.fileExists(atPath: fixture.journalURL.path))
+}
+
+func disabledPluginStaysDisabledAfterUpdate() async throws {
+    let fixture = try StoreFixture(disabled: true)
+    try await fixture.update()
+    expect(fixture.disabled)
+    expectEqual(try fixture.installedContents(), "new")
+}
+
+func loadedPackageFailureRollsBackTheStoreState() async throws {
+    let fixture = try StoreFixture(failLoadNew: true)
+    await expectThrows { try await fixture.update() }
+    expectEqual(try fixture.installedContents(), "old")
+    expectEqual(fixture.currentOrigins, fixture.oldOrigins)
+    expectEqual(try fixture.persistedOrigins(), fixture.oldOrigins)
+}
+```
+
+- [ ] **Step 6: Run the store tests and verify RED**
+
+Run: `scripts/test-plugin-update.sh`
+
+Expected: the malformed-folder or loaded-package test fails against the current store sequence.
+
+- [ ] **Step 7: Wire `LiveFolderPluginStore` to the operation and synchronous sidebar save**
+
+Recover a pending journal before a normal package scan. During an active update, reload without running recovery. After loading the new package, require `packages` to contain the confirmed package and, when enabled, require `entries` to contain it. Apply the precomputed origin map, call `saveSidebarNow()`, then refresh stale folders only after commit.
+
+- [ ] **Step 8: Localize every new user-visible error**
+
+Pass these through `L10n.tr`: an update that is no longer valid, a changed confirmation, a non-user plugin, a malformed current folder, a load failure, a save failure, and a rollback failure. Add `folderSetupInvalid` refusal text from the spec to CraCore tests.
+
+- [ ] **Step 9: Run focused app and localization tests**
+
+Run: `scripts/test-plugin-update.sh && scripts/l10n.py check && scripts/test-store.sh`
+
+Expected: PASS.
+
+- [ ] **Step 10: Commit Task 10**
+
+```bash
+git add Sources/Cra/Services/LiveFolderPluginStore.swift Sources/Cra/Services/SidebarStore.swift Sources/Cra/UI/Settings/PluginsPane.swift Tests/LiveFolderPluginUpdateTests.swift Packages/CraCore/Sources/CraCore/LiveFolderPluginInstallPlan.swift Packages/CraCore/Tests/CraCoreTests/LiveFolderPluginInstallPlanTests.swift
+git commit -m "Live folder plugins: update only as confirmed"
+```
+
+### Task 11: ドキュメント、負の対照、全体検証、手動確認
 
 **Files:**
-- Modify: `Sources/Cra/UI/Settings/PluginsPane.swift`、`docs/live-folder-plugins.md`
+- Modify: `docs/live-folder-plugins.md`
+- Modify: `docs/release-checklist.md`
 
-- [ ] **Step 1: `PluginsPane.add()` を分岐させる**
+- [ ] **Step 1: Update the public documentation and release checklist**
 
-ZIP を読んだあと `registry.plan(for: package)` を見る。
-- `install`: 今のまま。
-- `update(addedOrigins:)`: タイトル「Update “<name>” to <version>?」、ボタン「Update Plugin」。`addedOrigins` が空なら本文「Its folders and settings stay.」、空でなければ今の同意文と同じ形で `addedOrigins` だけを並べ、最後に「Its folders and settings stay.」。承認で `registry.update`。
-- それ以外: `refusal` の message を `error`（ペインの赤い注記）に入れ、ダイアログは出さない。
+Keep the user-facing update description. Add manual checklist rows for a loaded-manifest/saved-consent mismatch, removal of an origin, one malformed setup folder, interruption recovery, and disabled-plugin retention. Do not document internal marker or journal filenames.
 
-- [ ] **Step 2: `docs/live-folder-plugins.md` の Installing a package を直す**
+- [ ] **Step 2: Run focused tests against the fixed code**
 
-「Duplicate IDs are rejected」の文を、同じ `id` で新しい版の ZIP は置き換わる（フォルダーと設定は残る、サイトが増えれば確認する、増えたサイトは既存のフォルダーにも届き消えたサイトは外れる）、同じ版・古い版・比べられない版は置き換えない、組み込みは置き換えない、に書き換える。
+Run: `swift test --package-path Packages/CraCore --filter 'LiveFolderPlugin' && scripts/test-plugin-update.sh`
 
-- [ ] **Step 3: `scripts/l10n.py check`、`scripts/test.sh`、`scripts/coverage.py` を実行して通ることを確かめる**
+Expected: PASS.
 
-- [ ] **Step 4: 手で確かめる**
+- [ ] **Step 3: Run the negative control**
 
-`scripts/build.sh` で作り、`CRA_DATA_DIR` を一時ディレクトリにして起動する。GitHub Search Live Folder の v1.0.0 を入れてフォルダーを 1 つ作り、次を確かめる。
-1. `version` を 1.1.0 にした ZIP: 更新のダイアログ、フォルダーとタブが残る。
-2. `sessionOrigins` に `https://api.github.com` を足した 1.2.0: 増えたサイトだけが並ぶ。Cancel で 1.1.0 のまま、承認でフォルダーの `sessionOrigins`（`sidebar.json`）に増える。
-3. 1.0.0（古い版）、1.2.0（同じ版）、`1.3-beta`: ペインの注記に文面が出て、何も変わらない。
-4. 壊れた ZIP（`main.js` の無い 1.3.0）: エラーが出て、1.2.0 のまま動く。
+In a temporary worktree at the parent commit before Tasks 7–10, copy only the new tests and harness, then run the same focused commands. Expected: the saved-consent, malformed-folder, transaction, and confirmation tests fail for the reasons named in their RED steps. Remove the temporary worktree afterward without changing `plugin-update`.
 
-- [ ] **Step 5: コミット** — `Live folder plugins: update a plugin by adding its newer ZIP`
+- [ ] **Step 4: Run the complete automated validation**
 
-### Task 6: PR
+Run: `scripts/l10n.py check && scripts/test.sh && scripts/coverage.py`
 
-- [ ] **Step 1: `origin/main` を取り込み、`scripts/test.sh` を通す**
-- [ ] **Step 2: ユーザーの承認を得てから `fork` に push し、crabrowser/cra に PR を出す**（本文に Discussion #2663 へのリンク、手で確かめた内容、CLA の署名は bot に従う）
+Expected: all tests pass; changed-line coverage is at least70% and CraCore coverage at least85%.
+
+- [ ] **Step 5: Build and run the manual update matrix**
+
+Use a temporary `CRA_DATA_DIR`. Verify: normal update; added origin shown and added; removed origin removed; saved-consent drift still prompts; Cancel leaves old state; malformed setup refuses before replacement; same/older/incomparable versions refuse; missing `main.js` leaves old version; disabled plugin stays disabled; tabs keep the same IDs after update and refresh.
+
+- [ ] **Step 6: Verify interrupted-update recovery**
+
+Use the harness-supported pause point after file replacement and before sidebar commit, terminate the test Cra, relaunch, and verify that the old package and old origins are restored before the plugin runs. Repeat at the pause point after journal deletion and verify that the new package and new origins remain while the old backup is removed.
+
+- [ ] **Step 7: Recheck the long-language layouts**
+
+Temporarily add the same French and Russian test translations, verify the update dialog and longest refusal fit, then revert `resources/l10n` and rebuild the English-only app.
+
+- [ ] **Step 8: Commit Task 11**
+
+```bash
+git add docs/live-folder-plugins.md docs/release-checklist.md
+git commit -m "Live folder plugins: document recoverable updates"
+```
+
+### Task 12: 最終レビューとPR（ユーザー承認までpushしない）
+
+- [ ] **Step 1: Run a fresh whole-branch review against `origin/main`**
+
+The reviewer must recheck the two permission findings, crash/rollback behavior, confirmation identity, localization, and production-path tests. Fix every Critical and Important finding through the plan's review loop.
+
+- [ ] **Step 2: Confirm the worktree is clean and list exact verification evidence**
+
+Run: `git status --short` and the final focused/full test commands from Task 11. Expected: no tracked changes and all required checks pass.
+
+- [ ] **Step 3: Ask for approval before push and PR creation**
+
+Do not push or open the PR until the user approves. The PR excludes `docs/superpowers/`, links Discussion #2663, names manual checks, asks #240 maintainers to translate the new strings, and states that French and Russian long-layout checks passed.
