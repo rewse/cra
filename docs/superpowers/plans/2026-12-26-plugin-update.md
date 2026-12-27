@@ -427,13 +427,14 @@ git commit -m "Live folder plugins: recover interrupted updates"
 ### Task 10: ストアとダイアログを安全な更新経路へ接続する
 
 **Files:**
+- Modify: `Sources/Cra/Services/LiveFolderPluginUpdate.swift`
 - Modify: `Sources/Cra/Services/LiveFolderPluginStore.swift`
 - Modify: `Sources/Cra/Services/SidebarStore.swift`
 - Modify: `Sources/Cra/UI/Settings/PluginsPane.swift`
 - Modify: `Tests/LiveFolderPluginUpdateTests.swift`
 
 **Interfaces:**
-- Produces in the app layer: `struct LiveFolderPluginInstallConfirmation: Equatable` with `decision: LiveFolderPluginInstallPlan`, `installing: LiveFolderPluginPackage`, and `installed: LiveFolderPluginPackage?`.
+- Produces in `LiveFolderPluginUpdate.swift`: `struct LiveFolderPluginInstallConfirmation: Equatable` with `decision: LiveFolderPluginInstallPlan`, `installing: LiveFolderPluginPackage`, and `installed: LiveFolderPluginPackage?`.
 - Changes: `LiveFolderPluginStore.plan(for:) throws -> LiveFolderPluginInstallConfirmation`.
 - Changes: `LiveFolderPluginStore.update(_:confirmed:)` to accept `LiveFolderPluginInstallConfirmation`.
 - Produces: `SidebarStore.saveSidebarNow() -> Bool`, which calls `sidebarFile.saveNow(document)` and reports failure.
