@@ -621,3 +621,100 @@ Run: `git status --short` and the final focused/full test commands from Task 11.
 - [ ] **Step 3: Ask for approval before push and PR creation**
 
 Do not push or open the PR until the user approves. The PR excludes `docs/superpowers/`, links Discussion #2663, names manual checks, asks #240 maintainers to translate the new strings, and states that French and Russian long-layout checks passed.
+
+### Task 13: 残った2件（ディレクトリ名とIDの不一致、古いサインイン表示）
+
+Task 12 の最終レビュー後、後回しにした項目のうち2件をここで直す。設定同期による権限の縮小、`move` seam、rollback 中の staging 削除失敗は直さず、PR 本文に書く。Task 12 の Step 2 と Step 3（検証と PR 前の確認）は、このタスクのあとにもう一度行う。
+
+**Files:**
+- Modify: `Sources/Cra/Services/SidebarStore.swift`（`applyLiveFolderPluginSessionOrigins`）
+- Modify: `Tests/StoreTests.swift`
+- Modify: `Tests/LiveFolderPluginUpdateTests.swift`
+
+**Interfaces:**
+- Changes: `SidebarStore.applyLiveFolderPluginSessionOrigins(_ origins: [UUID: [String]])` は、対象フォルダーの `plugin?.sessionOrigins` を書き換えるとき、同時に `plugin?.signIn` を nil にする。`settings`、`filters`、`state`、`snapshot`、タブには触れない。`signIn` はプラグインの `signIn` メソッドの答えのキャッシュで、nil なら次の refresh で `LiveFolderPluginConfiguration.readsSignIn(force:)` が true になり、インストール済みの版に聞き直す。rollback と起動時回復も同じメソッドで旧 origin を戻すので、そのときも `signIn` は消える。次の refresh で旧版に聞き直すだけなので安全である。この理由をメソッドの doc comment に現在形で書く。
+- Changes: `StoreFixture.make(...)` に `installedDirectoryName: String = "example.plugin"` を足す。インストール済みパッケージをこの名前のディレクトリに書く。manifest の `id` は `example.plugin` のまま。
+
+- [ ] **Step 1: サインインのキャッシュを消すテストを書く**
+
+`Tests/StoreTests.swift` に足し、`main()` のテスト一覧に登録する。
+
+```swift
+@MainActor
+private static func pluginUpdateForgetsCachedSignIn() {
+    let store = AppComposition(clock: ManualScheduler()).store
+    var configuration = LiveFolderPluginConfiguration(id: "custom.tasks", settings: ["server": "https://a.test"], filters: ["mine"],
+                                                      state: ["cursor": "v1"], sessionOrigins: ["https://a.test"])
+    configuration.signIn = LiveFolderPluginSnapshot.Action(title: "Sign in to old", url: "https://a.test/old-login")
+    guard let folder = store.createPluginFolder(configuration, title: "Tasks", inSpace: store.focusedSpaceID) else {
+        return expect(false, "a plugin folder is created")
+    }
+    store.applyLiveFolderPluginSessionOrigins([folder.id: ["https://a.test", "https://b.test"]])
+    let plugin = store.item(folder.id)?.liveFolder?.plugin
+    expect(plugin?.sessionOrigins == ["https://a.test", "https://b.test"], "an update saves the new sites")
+    expect(plugin?.signIn == nil, "an update forgets the old version's sign-in link, so the next refresh asks the new version")
+    expect(plugin?.settings == configuration.settings, "an update keeps the folder's settings")
+    expect(plugin?.filters == configuration.filters, "an update keeps the folder's filters")
+    expect(plugin?.state == configuration.state, "an update keeps the folder's state")
+}
+```
+
+`LiveFolderPluginSnapshot.Action` の初期化子が違えば、既存の初期化子に合わせる。assertion は変えない。
+
+- [ ] **Step 2: 失敗を確かめる**
+
+Run: `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer scripts/test-store.sh`
+Expected: FAIL。`an update forgets the old version's sign-in link` だけが失敗し、ほかの4つは通る。
+
+- [ ] **Step 3: `applyLiveFolderPluginSessionOrigins` で `signIn` を消す**
+
+`updateLiveFolder` に渡すクロージャで、`$0.plugin?.sessionOrigins = value` に続けて `$0.plugin?.signIn = nil` を書く。doc comment に理由を書く。
+
+- [ ] **Step 4: 通ることを確かめる**
+
+Run: `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer scripts/test-store.sh`
+Expected: PASS。
+
+- [ ] **Step 5: ディレクトリ名が ID と違うプラグインの更新テストを書く**
+
+`Tests/LiveFolderPluginUpdateTests.swift` に足し、ハーネスの全体一覧と個別実行名 `store-updates-the-loaded-directory` に登録する。
+
+```swift
+private static func storeUpdatesTheDirectoryThePluginWasLoadedFrom() async throws {
+    let fixture = try await StoreFixture.make(installedDirectoryName: "example-plugin-renamed")
+    try await fixture.update()
+    expectEqual(try fixture.installedContents(), "new", "the loaded directory holds the new version")
+    let pluginRoot = fixture.installed.deletingLastPathComponent()
+    let byID = pluginRoot.appendingPathComponent("example.plugin")
+    expect(!FileManager.default.fileExists(atPath: byID.path), "no second copy is made under the plugin's id")
+    let leftovers = try FileManager.default.contentsOfDirectory(atPath: pluginRoot.path)
+        .filter { $0.hasPrefix(".install-") || $0.hasPrefix(".replaced-") || $0.hasPrefix(".replacement-") }
+    expectEqual(leftovers, [], "no working copies are left")
+    expectEqual(fixture.sidebar.configurations[fixtureFolder]?.sessionOrigins, fixture.expectedNewOrigins, "the folder gets the new sites")
+}
+```
+
+- [ ] **Step 6: 今のコードで通ることを確かめる**
+
+Run: `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer scripts/test-plugin-update.sh store-updates-the-loaded-directory`
+Expected: PASS。この挙動は `c576a2c88` ですでに直っているので、テストは最初から通る。
+
+- [ ] **Step 7: 修正を一時的に戻して失敗を確かめる（負の対照）**
+
+`LiveFolderPluginStore.update` で `LiveFolderPluginUpdateOperation` に渡す `installed:` を、一時的に `dependencies.userDirectory.appendingPathComponent(id, isDirectory: true)` に変え、Step 6 のコマンドを実行する。
+Expected: FAIL（ID 名のディレクトリが無いので置き換えが失敗し、更新がエラーになる）。
+確かめたら `git checkout -- Sources/Cra/Services/LiveFolderPluginStore.swift` で戻し、Step 6 のコマンドが PASS に戻ること、`git diff` にこのファイルが出ないことを確かめる。
+
+- [ ] **Step 8: 全体を確かめる**
+
+Run: `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer scripts/test-plugin-update.sh && DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer scripts/test-store.sh && DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer scripts/build.sh debug && git diff --check`
+Expected: すべて exit 0。
+
+- [ ] **Step 9: コミット**
+
+```bash
+git add Sources/Cra/Services/SidebarStore.swift Tests/StoreTests.swift
+git commit -m "fix: ask an updated live folder plugin for its sign-in again"
+git add Tests/LiveFolderPluginUpdateTests.swift
+git commit -m "test: update a plugin loaded from a directory not named after its id"
+```
